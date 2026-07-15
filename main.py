@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Optional
 from dotenv import load_dotenv
 import requests
+from imageio_ffmpeg import get_ffmpeg_exe
 from moviepy import VideoFileClip, AudioFileClip
 import job_queue
 
@@ -78,6 +79,28 @@ QUALITY_FLAGS = {
     "high": "-qh",
     "4k": "-qk",
 }
+
+
+def resolve_ffmpeg_executable() -> str:
+    configured_path = os.getenv("FFMPEG_BINARY")
+    if configured_path:
+        resolved_path = shutil.which(configured_path)
+        if resolved_path:
+            return resolved_path
+        if Path(configured_path).is_file():
+            return configured_path
+
+    system_ffmpeg = shutil.which("ffmpeg")
+    if system_ffmpeg:
+        return system_ffmpeg
+
+    bundled_ffmpeg = get_ffmpeg_exe()
+    if bundled_ffmpeg and Path(bundled_ffmpeg).is_file():
+        return bundled_ffmpeg
+
+    raise RuntimeError(
+        "FFmpeg executable was not found. Install FFmpeg or set FFMPEG_BINARY."
+    )
 
 
 def fix_manim_script(script_code: str) -> str:
@@ -369,7 +392,8 @@ async def render_and_upload(request: RenderRequest):
             concat_list_path = Path("media") / f"{temp_file_base}_concat.txt"
             with open(concat_list_path, "w") as f:
                 for video in rendered_videos:
-                    f.write(f"file '{video.absolute()}'\n")
+                    # FFmpeg concat files require forward slashes on Windows.
+                    f.write(f"file '{video.resolve().as_posix()}'\n")
             
             # Output path for concatenated video
             final_video = Path("media") / "videos" / temp_file_base / quality_folder / "final_output.mp4"
@@ -377,7 +401,7 @@ async def render_and_upload(request: RenderRequest):
             
             # Concatenate videos using ffmpeg
             concat_result = subprocess.run(
-                ["ffmpeg", "-f", "concat", "-safe", "0", "-i", str(concat_list_path), 
+                [resolve_ffmpeg_executable(), "-f", "concat", "-safe", "0", "-i", str(concat_list_path),
                  "-c", "copy", str(final_video)],
                 capture_output=True,
                 text=True
@@ -528,7 +552,7 @@ async def mux_audio_video(request: MuxRequest):
                 filter_str = ",".join(atempo_filters)
                 
                 ffmpeg_cmd = [
-                    "ffmpeg", "-i", str(audio_path),
+                    resolve_ffmpeg_executable(), "-i", str(audio_path),
                     "-filter:a", filter_str,
                     "-y",  # Overwrite output
                     str(sped_audio_path)
