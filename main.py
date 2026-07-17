@@ -1,4 +1,6 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import json
 import threading
 import time
 from uuid import uuid4
@@ -15,11 +17,21 @@ from typing import Optional
 from dotenv import load_dotenv
 import requests
 from imageio_ffmpeg import get_ffmpeg_exe
-from moviepy import VideoFileClip, AudioFileClip
 import job_queue
 
 # Load environment variables from .env file
 load_dotenv()
+
+# MoviePy reads FFMPEG_BINARY while it is being imported. Resolve a portable
+# fallback first when a local "ffmpeg" executable is not on PATH.
+configured_ffmpeg = os.getenv("FFMPEG_BINARY")
+if not configured_ffmpeg or (
+    configured_ffmpeg in {"ffmpeg", "ffmpeg.exe"}
+    and shutil.which(configured_ffmpeg) is None
+):
+    os.environ["FFMPEG_BINARY"] = get_ffmpeg_exe()
+
+from moviepy import VideoFileClip, AudioFileClip
 
 app = FastAPI(title="Manim API with Supabase")
 
@@ -72,12 +84,44 @@ class AsyncRenderRequest(RenderRequest):
     bucket_name: str = "muxvideos"
     audio_speed: float = 1.0
 
+
+class RichSceneRequest(BaseModel):
+    scene_name: str
+    script_code: str
+    audio_url: str
+    audio_duration: float
+    coder_agent_id: str
+    narration: str = ""
+    purpose: str = ""
+
+
+class RichRenderRequest(BaseModel):
+    scenes: list[RichSceneRequest]
+    quality: str = "medium"
+    prompt_id: str
+    prompt_record_id: str
+    script_id: str
+    video_record_id: str
+    mux_record_id: str
+    callback_url: str
+    callback_secret: str | None = None
+    repair_url: str
+    output_name: str | None = None
+    bucket_name: str = "muxvideos"
+    max_repair_attempts: int = 3
+
 # Map quality to Manim flags
 QUALITY_FLAGS = {
     "low": "-ql",
     "medium": "-qm",
     "high": "-qh",
     "4k": "-qk",
+}
+QUALITY_FOLDERS = {
+    "low": "480p15",
+    "medium": "720p30",
+    "high": "1080p60",
+    "4k": "2160p60",
 }
 
 
@@ -132,6 +176,11 @@ def fix_manim_script(script_code: str) -> str:
         return f'.get_edge({direction})'
     
     script_code = re.sub(get_edge_pattern, fix_get_edge, script_code)
+
+    # The legacy sanitizer below is intentionally bypassed. Replacing Tex,
+    # ValueTracker, updaters, matrices, and angle helpers made valid scenes bland
+    # or invalid. Rich scenes are instead rendered and repaired from real stderr.
+    return script_code
     
     # Replace Tex() with Text() to avoid LaTeX issues
     script_code = re.sub(r'\bTex\(', 'Text(', script_code)
@@ -189,6 +238,397 @@ def deliver_callback(url: str, payload: dict, secret: str | None) -> None:
 
 # Global dict to track active jobs (to prevent loss on restart)
 active_jobs = {}
+
+
+UNSAFE_SCRIPT_KEYWORDS = [
+    "import os",
+    "import subprocess",
+    "from subprocess",
+    "exec(",
+    "eval(",
+    "__import__",
+    "open(",
+    "file(",
+    "socket",
+    "requests",
+]
+
+
+def build_fallback_scene(scene: RichSceneRequest) -> str:
+    """Create a deterministic last-resort scene so one failure cannot kill a lesson."""
+    heading = json.dumps((scene.purpose or "Key idea")[:64], ensure_ascii=False)
+    return f'''from manim import *
+import numpy as np
+
+class {scene.scene_name}(Scene):
+    def construct(self):
+        AUDIO_DURATION = {scene.audio_duration:.3f}
+        elapsed = 0.0
+        self.camera.background_color = "#0E1116"
+        title = Text({heading}, font_size=34, color=YELLOW)
+        if title.width > 12.6:
+            title.scale_to_fit_width(12.6)
+        title.to_edge(UP)
+        plane = NumberPlane(x_range=[-6, 6, 1], y_range=[-3.2, 3.2, 1]).set_opacity(0.35)
+        graph = plane.plot(lambda x: np.sin(x), x_range=[-6, 6], color=BLUE)
+        t = ValueTracker(-6.0)
+        dot = always_redraw(lambda: Dot(plane.c2p(t.get_value(), np.sin(t.get_value())), color=YELLOW))
+        self.play(Write(title), Create(plane), run_time=1.6); elapsed += 1.6
+        self.play(Create(graph), run_time=1.8); elapsed += 1.8
+        self.play(FadeIn(dot), run_time=0.6); elapsed += 0.6
+        remaining = AUDIO_DURATION - elapsed
+        if remaining > 1.5:
+            sweep = max(2.0, remaining - 0.5)
+            self.play(t.animate.set_value(6.0), run_time=sweep, rate_func=linear); elapsed += sweep
+        self.wait(max(0.1, min(1.0, AUDIO_DURATION - elapsed)))
+'''
+
+
+def request_scene_repair(
+    scene: RichSceneRequest,
+    script_code: str,
+    stderr: str,
+    request: RichRenderRequest,
+) -> str:
+    response = requests.post(
+        request.repair_url,
+        json={
+            "coderAgentId": scene.coder_agent_id,
+            "sceneName": scene.scene_name,
+            "scriptCode": script_code,
+            "stderr": stderr[-8000:],
+            "audioDuration": scene.audio_duration,
+        },
+        headers={
+            "Content-Type": "application/json",
+            **(
+                {"X-Callback-Secret": request.callback_secret}
+                if request.callback_secret
+                else {}
+            ),
+        },
+        timeout=180,
+    )
+    response.raise_for_status()
+    repaired = response.json().get("scriptCode")
+    if not isinstance(repaired, str) or f"class {scene.scene_name}" not in repaired:
+        raise RuntimeError("Scene repair response did not contain valid Python code")
+    return repaired
+
+
+def find_scene_video(media_dir: Path, script_path: Path, scene_name: str, quality: str) -> Path:
+    output = (
+        media_dir
+        / "videos"
+        / script_path.stem
+        / QUALITY_FOLDERS.get(quality, "720p30")
+        / f"{scene_name}.mp4"
+    )
+    if not output.exists():
+        raise RuntimeError(f"Manim succeeded but did not produce {output}")
+    return output
+
+
+def render_and_mux_rich_scene(
+    scene: RichSceneRequest,
+    request: RichRenderRequest,
+    workspace: Path,
+) -> dict:
+    scene_dir = workspace / scene.scene_name
+    scene_dir.mkdir(parents=True, exist_ok=True)
+    media_dir = scene_dir / "media"
+    script_path = scene_dir / f"{scene.scene_name}.py"
+    flag = QUALITY_FLAGS.get(request.quality, "-qm")
+    script_code = scene.script_code
+    repair_errors: list[str] = []
+    used_fallback = False
+    rendered_path: Path | None = None
+
+    for attempt in range(request.max_repair_attempts + 1):
+        if any(keyword in script_code for keyword in UNSAFE_SCRIPT_KEYWORDS):
+            stderr = "Unsafe Python operation detected in generated scene."
+            result_code = 1
+        else:
+            script_path.write_text(script_code, encoding="utf-8")
+            try:
+                result = subprocess.run(
+                    [
+                        "manim",
+                        flag,
+                        "--media_dir",
+                        str(media_dir),
+                        str(script_path),
+                        scene.scene_name,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
+                )
+                stderr = result.stderr or result.stdout
+                result_code = result.returncode
+            except subprocess.TimeoutExpired:
+                stderr = f"{scene.scene_name} exceeded the 300 second render timeout."
+                result_code = 1
+
+        if result_code == 0:
+            rendered_path = find_scene_video(
+                media_dir, script_path, scene.scene_name, request.quality
+            )
+            if attempt > 0:
+                print(f"[RENDER] {scene.scene_name} succeeded after {attempt} repair(s)")
+            break
+
+        repair_errors.append(stderr[-2000:])
+        print(
+            f"[RENDER] {scene.scene_name} attempt {attempt + 1} failed: "
+            f"{stderr[-500:]}"
+        )
+        if attempt < request.max_repair_attempts:
+            try:
+                print(f"[REPAIR] Requesting LLM repair for {scene.scene_name} via {request.repair_url}")
+                script_code = request_scene_repair(scene, script_code, stderr, request)
+                continue
+            except Exception as repair_error:
+                repair_errors.append(f"Repair request failed: {repair_error}")
+                print(f"[REPAIR] {scene.scene_name} repair request FAILED: {repair_error}")
+                break
+
+    if rendered_path is None:
+        used_fallback = True
+        print(
+            f"[FALLBACK] {scene.scene_name} exhausted repairs; rendering generic fallback scene"
+        )
+        script_code = build_fallback_scene(scene)
+        script_path.write_text(script_code, encoding="utf-8")
+        fallback_result = subprocess.run(
+            [
+                "manim",
+                flag,
+                "--media_dir",
+                str(media_dir),
+                str(script_path),
+                scene.scene_name,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        if fallback_result.returncode != 0:
+            raise RuntimeError(
+                json.dumps(
+                    {
+                        "scene": scene.scene_name,
+                        "attemptErrors": repair_errors,
+                        "fallbackError": fallback_result.stderr[-4000:],
+                    }
+                )
+            )
+        rendered_path = find_scene_video(
+            media_dir, script_path, scene.scene_name, request.quality
+        )
+
+    audio_path = scene_dir / "narration.wav"
+    audio_response = requests.get(scene.audio_url, timeout=60)
+    audio_response.raise_for_status()
+    audio_path.write_bytes(audio_response.content)
+
+    muxed_path = scene_dir / f"{scene.scene_name}-muxed.mp4"
+    duration = max(0.2, scene.audio_duration)
+    ffmpeg_result = subprocess.run(
+        [
+            resolve_ffmpeg_executable(),
+            "-y",
+            "-i",
+            str(rendered_path),
+            "-i",
+            str(audio_path),
+            "-filter_complex",
+            (
+                f"[0:v]tpad=stop_mode=clone:stop_duration={duration:.3f},"
+                f"trim=duration={duration:.3f},setpts=PTS-STARTPTS[v];"
+                f"[1:a]apad,atrim=duration={duration:.3f},asetpts=PTS-STARTPTS[a]"
+            ),
+            "-map",
+            "[v]",
+            "-map",
+            "[a]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            str(muxed_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    if ffmpeg_result.returncode != 0:
+        raise RuntimeError(
+            json.dumps(
+                {
+                    "scene": scene.scene_name,
+                    "stage": "mux",
+                    "stderr": ffmpeg_result.stderr[-4000:],
+                }
+            )
+        )
+
+    return {
+        "scene_name": scene.scene_name,
+        "path": muxed_path,
+        "repairs": min(len(repair_errors), request.max_repair_attempts),
+        "used_fallback": used_fallback,
+        "errors": repair_errors,
+    }
+
+
+def process_rich_render_job(job_id: str, payload: dict) -> None:
+    request = RichRenderRequest(**payload)
+    active_jobs[job_id] = {"status": "PROCESSING", "started_at": time.time()}
+    job_queue.update_job_status(job_id, "processing")
+    workspace = Path(tempfile.mkdtemp(prefix=f"bytelearn-{job_id}-"))
+    callback_payload: dict[str, object] = {
+        "jobId": job_id,
+        "promptId": request.prompt_id,
+        "videoRecordId": request.video_record_id,
+        "muxRecordId": request.mux_record_id,
+        "status": "PROCESSING",
+    }
+
+    try:
+        if not request.scenes:
+            raise RuntimeError("Render request contained no scenes")
+
+        cpu_workers = max(1, int((os.cpu_count() or 2) * 0.75))
+        workers = min(len(request.scenes), cpu_workers, int(os.getenv("MAX_RENDER_WORKERS", "4")))
+        ordered_results: list[dict | None] = [None] * len(request.scenes)
+        scene_errors: list[dict] = []
+
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            future_to_index = {
+                executor.submit(render_and_mux_rich_scene, scene, request, workspace): index
+                for index, scene in enumerate(request.scenes)
+            }
+            for future in as_completed(future_to_index):
+                index = future_to_index[future]
+                try:
+                    ordered_results[index] = future.result()
+                except Exception as error:
+                    scene_errors.append(
+                        {
+                            "scene": request.scenes[index].scene_name,
+                            "error": str(error),
+                        }
+                    )
+
+        if scene_errors:
+            raise RuntimeError(json.dumps({"sceneErrors": scene_errors}))
+
+        results = [result for result in ordered_results if result is not None]
+        concat_list = workspace / "concat.txt"
+        concat_list.write_text(
+            "".join(f"file '{result['path'].resolve().as_posix()}'\n" for result in results),
+            encoding="utf-8",
+        )
+        final_path = workspace / f"{request.output_name or f'final_{job_id}'}.mp4"
+        concat_result = subprocess.run(
+            [
+                resolve_ffmpeg_executable(),
+                "-y",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(concat_list),
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                str(final_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        if concat_result.returncode != 0:
+            raise RuntimeError(f"Final concat failed: {concat_result.stderr[-4000:]}")
+
+        file_name = final_path.name
+        with final_path.open("rb") as final_file:
+            upload_result = supabase.storage.from_(request.bucket_name).upload(
+                file_name,
+                final_file,
+                {"contentType": "video/mp4", "upsert": "true"},
+            )
+        if not getattr(upload_result, "data", upload_result):
+            raise RuntimeError("Final video upload failed")
+        public_url = supabase.storage.from_(request.bucket_name).get_public_url(file_name)
+        public_data = getattr(public_url, "data", public_url)
+        if isinstance(public_data, dict):
+            final_url = (
+                public_data.get("publicUrl")
+                or public_data.get("public_url")
+                or public_data.get("signedUrl")
+            )
+        else:
+            final_url = str(public_data)
+        if not final_url:
+            raise RuntimeError("Could not obtain final video URL")
+
+        callback_payload.update(
+            {
+                "status": "COMPLETED",
+                "videoUrl": final_url,
+                "finalVideoUrl": final_url,
+                "sceneRepairs": [
+                    {
+                        "scene": result["scene_name"],
+                        "repairs": result["repairs"],
+                        "usedFallback": result["used_fallback"],
+                    }
+                    for result in results
+                ],
+            }
+        )
+    except Exception as error:
+        callback_payload.update({"status": "FAILED", "error": str(error)})
+        print(f"[RICH QUEUE] Job {job_id} failed: {error}")
+    finally:
+        active_jobs.pop(job_id, None)
+        job_queue.delete_job(job_id)
+        deliver_callback(request.callback_url, callback_payload, request.callback_secret)
+        shutil.rmtree(workspace, ignore_errors=True)
+
+
+@app.post("/render-scenes-async")
+async def render_scenes_async(request: RichRenderRequest):
+    expected_secret = os.getenv("VIDEO_WEBHOOK_SECRET")
+    if expected_secret and request.callback_secret != expected_secret:
+        raise HTTPException(status_code=401, detail="Invalid callback secret")
+    if not request.scenes:
+        raise HTTPException(status_code=400, detail="At least one scene is required")
+
+    job_id = uuid4().hex
+    payload = request.model_dump()
+    job_queue.save_job(job_id, payload)
+    worker = threading.Thread(
+        target=process_rich_render_job,
+        args=(job_id, payload),
+        daemon=False,
+    )
+    worker.start()
+    print(f"[RICH QUEUE] Scheduled {job_id} with {len(request.scenes)} scenes")
+    return {"status": "queued", "job_id": job_id}
+
 
 def process_render_and_mux_job(job_id: str, payload: dict) -> None:
     active_jobs[job_id] = {"status": "PROCESSING", "started_at": time.time()}

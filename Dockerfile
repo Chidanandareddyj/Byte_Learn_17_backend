@@ -4,9 +4,8 @@ FROM python:3.11-slim
 # Set working directory
 WORKDIR /app
 
-# Install system dependencies required for Manim.
-# Generated scenes use Pango Text rather than Tex/MathTex, so texlive-full
-# is intentionally omitted; it adds several GB and can stall small EC2 builds.
+# Install Manim plus a focused LaTeX toolchain for MathTex/Tex. This is much
+# smaller than texlive-full while supporting equations, matrices, and dvisvgm.
 RUN apt-get update && apt-get install -y \
     build-essential \
     gcc \
@@ -16,6 +15,12 @@ RUN apt-get update && apt-get install -y \
     libcairo2-dev \
     libpango1.0-dev \
     fonts-dejavu-core \
+    cm-super \
+    dvisvgm \
+    texlive-fonts-recommended \
+    texlive-latex-base \
+    texlive-latex-extra \
+    texlive-science \
     wget \
     && rm -rf /var/lib/apt/lists/*
 
