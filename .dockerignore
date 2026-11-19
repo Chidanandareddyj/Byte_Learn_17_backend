@@ -18,12 +18,14 @@ ENV/
 *.swo
 *~
 
-# Environment variables (will be passed at runtime)
+# Environment variables (passed at runtime)
 .env
 .env.local
+.env.example
 
-# Media files (generated at runtime)
+# Media and job files (generated at runtime)
 media/
+job_queue/
 *.mp4
 *.png
 *.jpg
@@ -32,9 +34,14 @@ media/
 .git/
 .gitignore
 
-# Documentation
-README.md
-LATEX_SUPPORT.md
+# Docs and tests (not needed in the image)
+*.md
+test_renderer.py
+smoke_rich_scene.py
+test_render_pipeline.py
+
+# Worker service is a separate image
+worker/
 
 # Temporary files
 *.log

@@ -1,132 +1,123 @@
-# ByteLearn Backend - Manim Video Rendering API
+# ByteLearn backend
 
-FastAPI backend for rendering Manim animations and uploading to Supabase.
+EC2 side of ByteLearn. Next.js on Vercel only writes Postgres rows. This compose stack does the rest.
 
-## Setup
-
-1. **Install dependencies:**
-```bash
-pip install fastapi uvicorn supabase python-dotenv
-pip install manim
+```
+Vercel  --writes-->  Postgres
+                       ^
+                       | poll / claim / status
+                     worker (Node 22)
+                       |
+                       | HTTP on the Docker network
+                     renderer (Python FastAPI + Manim)
+                       |
+                       v
+                   Supabase storage
 ```
 
-2. **Configure environment variables:**
+- **worker** claims the oldest `Mux` row with `status=QUEUED` and `stage=queued`, runs planning / TTS / scene coding / validate+repair, then asks the renderer to stitch the video.
+- **renderer** is not published to the host. It only `expose`s port 8000 for the worker. Vercel never calls EC2 and EC2 never calls Vercel.
+
+Prisma migrations live in `Byte_Learn_17/prisma`. The worker copies that schema (plus `Mux.stage` and `Mux.attempts`) and runs `prisma generate` only.
+
+## Services
+
+| Service | Image | Role |
+| --- | --- | --- |
+| `renderer` | `Dockerfile` in this directory | Validate Manim scenes and render/concat/upload |
+| `worker` | `worker/Dockerfile` | LLM, Deepgram TTS, job queue, renderer client |
+
+## Environment
+
+Copy `.env.example` to `.env` on the EC2 host. One file is loaded by both services.
+
+Canonical storage names are `SUPABASE_URL` and `SUPABASE_KEY` (service role). Compose does not remap them. The worker copies `NEXT_PUBLIC_SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` onto those canonical names in `worker/src/env.ts` if the canonical vars are empty.
+
+Required for a real generation:
+
+- `DATABASE_URL`
+- `CURSOR_API_KEY`
+- `DEEPGRAM_API_KEY` (if `ENABLE_TTS=true`)
+- `SUPABASE_URL` / `SUPABASE_KEY`
+- `RENDERER_SECRET` (sent as `X-Internal-Secret` when set)
+
+TTS: `ENABLE_TTS=true` calls Deepgram per scene. If `ENABLE_TTS` is not `true`, Deepgram is skipped and every scene uses `TEST_AUDIO_URL` (or a built-in public test clip) with duration estimated from narration word count. Non-English prompts still throw before that branch, same as before.
+
+## Supabase setup
+
+Create these storage buckets before the first generation, and make both **public**. Playback uses public URLs, not signed ones.
+
+- `audio` — worker uploads per-scene and aggregate narration here
+- the `MUX_BUCKET_NAME` bucket (default `muxvideos`) — renderer uploads the final video here
+
+## Run on EC2
+
 ```bash
 cp .env.example .env
-# Edit .env with your Supabase credentials
+# fill in secrets
+docker compose up -d --build
 ```
 
-3. **Run the server:**
-```bash
-uvicorn main:app --reload
-```
-
-The API will be available at `http://localhost:8000`
-
-## API Endpoints
-
-### POST /render-and-upload
-
-Renders a Manim animation and uploads it to Supabase storage.
-
-**Request Body:**
-```json
-{
-  "script_code": "from manim import *\n\nclass MyScene(Scene):\n    def construct(self):\n        # Your Manim code here",
-  "scene_name": "MyScene",
-  "quality": "low"
-}
-```
-
-**Quality Options:**
-- `low` - 480p15 (fast, good for testing)
-- `medium` - 720p30
-- `high` - 1080p60
-- `4k` - 2160p60
-
-**Response:**
-```json
-{
-  "success": true,
-  "video_url": "https://your-supabase-url/storage/v1/object/public/videos/MyScene_low.mp4",
-  "message": "Rendered and uploaded: MyScene_low.mp4"
-}
-```
-
-## Media Files & Cleanup
-
-### Automatic Cleanup
-The API automatically deletes temporary media files after successful upload to Supabase.
-
-### Manual Cleanup
-Run the cleanup script to remove old files:
+Logs:
 
 ```bash
-# Clean files older than 24 hours (default)
-python cleanup_media.py
-
-# Clean ALL media files (use with caution!)
-python cleanup_media.py --all
+docker compose logs -f worker
+docker compose logs -f renderer
 ```
 
-### Production Recommendations
+Stop:
 
-1. **Set up a cron job** to run cleanup periodically:
-   ```bash
-   # Run cleanup daily at 2 AM
-   0 2 * * * cd /path/to/backend && python cleanup_media.py
-   ```
-
-2. **Monitor disk space** - even with cleanup, monitor your server's disk usage
-
-3. **Don't commit media folder** - it's in `.gitignore` for a reason
-
-4. **Use environment variables** for sensitive data (Supabase keys, etc.)
-
-## File Structure
-
-```
-byte_learn_backend/
-├── main.py              # FastAPI application
-├── cleanup_media.py     # Media cleanup utility
-├── .env                 # Environment variables (not committed)
-├── .env.example         # Environment template
-├── .gitignore           # Git ignore rules
-└── media/               # Temporary Manim output (auto-deleted)
-    ├── videos/
-    ├── images/
-    └── Tex/
-```
-
-## Security Notes
-
-- The API blocks potentially unsafe code (imports of `os`, `subprocess`, `exec`, etc.)
-- In production, consider running Manim in a sandboxed environment
-- Implement rate limiting to prevent abuse
-- Use HTTPS in production
-- Keep your Supabase keys secure
-
-## Troubleshooting
-
-### MiKTeX/LaTeX Issues
-If you see LaTeX errors, update MiKTeX:
 ```bash
-miktex update
+docker compose down
 ```
 
-### Port Already in Use
-```bash
-# Windows
-netstat -ano | findstr :8000
-taskkill /PID <PID> /F
+The renderer `job_queue` named volume must persist so in-flight render jobs survive container restarts. Do not run `docker compose down -v` while jobs may be running.
 
-# Linux/Mac
-lsof -ti:8000 | xargs kill -9
+`stop_grace_period` is 2 hours so an in-flight Cursor or render call can finish. If the process is killed anyway, recovery below applies. The worker waits until the renderer is `service_healthy` before it starts.
+
+Do not run a generation against the production database from a laptop: it spends Cursor and Deepgram credits.
+
+## Worker pipeline
+
+1. Poll every `POLL_INTERVAL_MS` (default 5000). Claim the oldest `Mux` with `status=QUEUED` and `stage=queued` via `updateMany` so only one worker wins. Legacy `QUEUED` rows with a null stage are skipped.
+2. Mirror status onto the latest `Video` row for that prompt.
+3. Stages: `planning` → `narrating` → `coding` → `checking` → `rendering` → `done`.
+4. On success, `Mux.finalvideoUrl` and `Video.videoUrl` get the public URL. On failure both rows become `FAILED` with `errorMessage`.
+
+Scenes import `from bytelearn_kit import *` and subclass `TimedScene`. The worker validates with `POST /validate`, repairs with one Cursor call per failing scene (validation error and on-screen-text violations together), then always sends `fallback_code` to `POST /render`.
+
+## Recovery
+
+On startup the worker looks at `Mux` rows left in `PROCESSING`:
+
+- `stage=rendering` and `jobId` set: resume polling `GET /jobs/{job_id}`.
+- otherwise `attempts < 2`: set back to `QUEUED` with `stage=queued`.
+- otherwise: `FAILED` with `Generation was interrupted twice. Please try again.`
+
+SIGTERM stops claiming new jobs. The current Cursor or renderer call is allowed to finish; if it cannot, the next start recovers.
+
+## Worker layout
+
+```
+worker/
+  Dockerfile
+  prisma/schema.prisma    # generate only
+  src/index.ts            # poll loop, recovery, SIGTERM
+  src/pipeline.ts
+  src/cursor.ts
+  src/prompts.ts
+  src/tts.ts
+  src/renderer.ts
+  src/db.ts
+  src/dry-run.ts          # no-network checks
 ```
 
-### Manim Not Found
+Local typecheck (no Docker):
+
 ```bash
-pip install manim
-# or
-pip install manim-community
+cd worker
+npm install
+npx prisma validate
+npx tsc --noEmit
+npm run test:dry
 ```

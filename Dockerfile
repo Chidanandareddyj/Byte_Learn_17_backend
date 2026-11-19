@@ -1,11 +1,7 @@
-# Use Python 3.11 slim image as base
 FROM python:3.11-slim
 
-# Set working directory
 WORKDIR /app
 
-# Install Manim plus a focused LaTeX toolchain for MathTex/Tex. This is much
-# smaller than texlive-full while supporting equations, matrices, and dvisvgm.
 RUN apt-get update && apt-get install -y \
     build-essential \
     gcc \
@@ -24,35 +20,29 @@ RUN apt-get update && apt-get install -y \
     wget \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy requirements file
 COPY requirements.txt .
-
-# Install Python dependencies
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy application code
-COPY . .
+COPY main.py job_queue.py bytelearn_kit.py entrypoint.sh ./
 
-# Make entrypoint script executable
-RUN chmod +x entrypoint.sh
+# Renderer must run as a single process/container because the FIFO queue is in-process.
+RUN useradd --create-home --home-dir /home/renderer --uid 1000 --shell /usr/sbin/nologin renderer \
+    && mkdir -p /app/media /app/job_queue /home/renderer/.texlive \
+    && chown -R renderer:renderer /app /home/renderer \
+    && chmod +x entrypoint.sh
 
-# Create media directory for Manim outputs
-RUN mkdir -p /app/media
+ENV PYTHONUNBUFFERED=1
+ENV PYTHONPATH=/app
+ENV PORT=8000
+ENV HOME=/home/renderer
+ENV TEXMFVAR=/home/renderer/.texlive
+ENV TMPDIR=/tmp
 
-# Create job queue directory for persistent job storage
-RUN mkdir -p /app/job_queue
+USER renderer
 
-# Expose port (will be set by Sevalla via PORT env var)
 EXPOSE 8000
 
-# Add healthcheck with longer timeout for rendering jobs
-# Note: PORT is set via ENV, healthcheck uses default 8000 if PORT not available
-HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=5 \
-    CMD sh -c 'python -c "import urllib.request, os; port=os.getenv(\"PORT\", \"8000\"); urllib.request.urlopen(f\"http://localhost:{port}/health\").read()"' || exit 1
+HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=5 \
+    CMD python -c "import os, urllib.request; port=os.getenv('PORT','8000'); urllib.request.urlopen(f'http://127.0.0.1:{port}/health').read()"
 
-# Set environment variables
-ENV PYTHONUNBUFFERED=1
-ENV PORT=8000
-
-# Use entrypoint script
 ENTRYPOINT ["./entrypoint.sh"]
