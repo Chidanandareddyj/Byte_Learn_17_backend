@@ -1,5 +1,7 @@
 # ByteLearn backend
 
+**Live app:** [bytelearn17.vercel.app](https://bytelearn17.vercel.app) · **Frontend repo:** [Chidanandareddyj/Byte_Learn_17](https://github.com/Chidanandareddyj/Byte_Learn_17)
+
 EC2 side of ByteLearn. Next.js on Vercel only writes Postgres rows. This compose stack does the rest.
 
 ```
@@ -18,7 +20,11 @@ Vercel  --writes-->  Postgres
 - **worker** claims the oldest `Mux` row with `status=QUEUED` and `stage=queued`, runs planning / TTS / scene coding / validate+repair, then asks the renderer to stitch the video.
 - **renderer** is not published to the host. It only `expose`s port 8000 for the worker. Vercel never calls EC2 and EC2 never calls Vercel.
 
-Prisma migrations live in `Byte_Learn_17/prisma`. The worker copies that schema (plus `Mux.stage` and `Mux.attempts`) and runs `prisma generate` only.
+Prisma migrations live in the frontend repo, [`Byte_Learn_17/prisma`](https://github.com/Chidanandareddyj/Byte_Learn_17/tree/main/prisma). The worker copies that schema (plus `Mux.stage` and `Mux.attempts`) and runs `prisma generate` only.
+
+## Stack
+
+Node.js 22 worker (TypeScript, Prisma), Python FastAPI renderer with Manim and FFmpeg, Docker Compose, Cursor SDK for script generation, Deepgram for narration, Supabase storage for audio and video, Postgres for the job queue.
 
 ## Services
 
@@ -51,6 +57,8 @@ Create these storage buckets before the first generation, and make both **public
 - the `MUX_BUCKET_NAME` bucket (default `muxvideos`) — renderer uploads the final video here
 
 ## Run on EC2
+
+The deployed site only queues lessons. If this stack is stopped, new lessons stay queued until it is started again.
 
 ```bash
 cp .env.example .env
